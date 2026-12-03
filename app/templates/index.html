@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="refresh" content="3">
+<title>上联口测速演练（32 位计数器）</title>
+<style>
+  body{font-family:system-ui,"PingFang SC","Microsoft YaHei",sans-serif;margin:24px;color:#222;max-width:1120px}
+  h1{font-size:20px;margin-bottom:4px}
+  h2{font-size:16px;margin:18px 0 8px}
+  .cards{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}
+  .card{border:1px solid #ddd;border-radius:8px;padding:10px 16px;min-width:200px;background:#fff}
+  .card .k{font-size:12px;color:#777}
+  .card .v{font-size:20px;font-weight:600;margin-top:4px}
+  .ok{color:#0a7d2c}.bad{color:#b3261e}.warn{color:#9a6a00}
+  table{border-collapse:collapse;width:100%;font-size:13px}
+  th,td{border:1px solid #e6e6e6;padding:4px 8px;text-align:left}
+  th{background:#f6f6f6}
+  form.inline{display:inline-block;margin-right:14px}
+  input[type=number],input[type=text]{width:110px;padding:3px 6px}
+  input.narrow{width:64px}
+  button{padding:4px 12px;cursor:pointer}
+  .muted{color:#777;font-size:12px}
+  .flash{background:#fff8e1;border:1px solid #f0dfa0;padding:6px 10px;border-radius:6px;margin:8px 0;font-size:13px}
+  .banner{background:#fdecea;border:1px solid #f5c6c0;padding:8px 12px;border-radius:6px;margin:10px 0}
+</style>
+</head>
+<body>
+<h1>机房上联口测速演练 <span class="muted">（旧交换机 32 位字节计数器，mod 2³² 回绕）</span></h1>
+<p class="muted">每 3 秒自动刷新 ｜ 数据源：本地样例交换机 {{ switch_url }} ｜ 同一次启动内的两次读数，仅当线速允许的增量恰好一种时才报速率</p>
+
+{% with msgs = get_flashed_messages() %}
+  {% if msgs %}{% for m in msgs %}<div class="flash">{{ m }}</div>{% endfor %}{% endif %}
+{% endwith %}
+
+{% if wrap_risk %}
+<div class="banner bad">当前 线速 × 轮询间隔 = {{ max_bytes_per_poll | fmt_bytes }} ≥ 2³² 字节（4.0 GB）：
+计数器可能回绕多次，速率将无法唯一解算。请缩短轮询间隔，并相应调高查询限额。</div>
+{% endif %}
+
+<div class="cards">
+  <div class="card">
+    <div class="k">测得速率（最近一次成功）</div>
+    <div class="v {{ 'ok' if last_rate_bps is not none }}">{{ last_rate_bps | fmt_bps }}</div>
+    <div class="muted">{{ last_rate_ts if last_rate_ts else '尚无成功测速' }}</div>
+  </div>
+  <div class="card">
+    <div class="k">当前状态 / 缺值原因</div>
+    <div class="v {{ 'ok' if last_status == 'ok' else 'bad' }}">{{ status_labels.get(last_status, last_status) }}</div>
+    <div class="muted">{{ last_reason }}</div>
+  </div>
+  <div class="card">
+    <div class="k">已用额度（滚动 {{ quota_window }} 秒）</div>
+    <div class="v {{ 'bad' if quota_used >= quota_limit else 'ok' }}">{{ quota_used }} / {{ quota_limit }}</div>
+    <div class="muted">漏答的查询照样占额度 ｜ 累计已查询 {{ attempts_total }} 次</div>
+  </div>
+  <div class="card">
+    <div class="k">轮询间隔 ｜ 端口线速</div>
+    <div class="v">{{ poll_interval_s }} s ｜ {{ line_rate_mbps }} Mbps</div>
+    <div class="muted">间隔内线速上限 {{ max_bytes_per_poll | fmt_bytes }}（2³² = 4.0 GB）</div>
+  </div>
+</div>
+
+<h2>参数设置</h2>
+<form method="post" action="{{ url_for('update_config') }}">
+  端口线速(Mbps) <input type="number" name="line_rate_mbps" step="any" min="0.1" value="{{ line_rate_mbps }}">
+  查询限额(次/分钟) <input type="number" name="quota_per_min" min="1" value="{{ quota_limit }}">
+  轮询间隔(秒) <input type="number" name="poll_interval_s" step="any" min="0.2" value="{{ poll_interval_s }}">
+  模拟流量(Mbps) <input type="number" name="traffic_mbps" step="any" min="0" value="{{ traffic_mbps }}" placeholder="不变">
+  <button type="submit">应用</button>
+</form>
+<p class="muted">提示：升级上联后若出现“回绕歧义”，说明 32 位计数器在该线速与间隔下不够用——缩短轮询间隔可消除歧义，但会提高每分钟查询次数，需要相应调高限额。</p>
+
+<h2>故障注入（作用于样例交换机）</h2>
+<form class="inline" method="post" action="{{ url_for('inject_reboot') }}">
+  <button type="submit">模拟设备重启</button>
+</form>
+<form class="inline" method="post" action="{{ url_for('inject_silent') }}">
+  <button type="submit">模拟不应答</button> 时长(秒)
+  <input class="narrow" type="number" name="seconds" value="30" min="1" max="600">
+</form>
+<form class="inline" method="post" action="{{ url_for('inject_resume') }}">
+  <button type="submit">恢复应答</button>
+</form>
+
+<h2>样例交换机状态</h2>
+{% if switch %}
+<table>
+  <tr><th>启动标识</th><th>运行时长</th><th>模拟流量</th><th>当前计数器</th><th>不应答剩余</th></tr>
+  <tr>
+    <td>{{ switch.boot_id }}</td>
+    <td>{{ switch.uptime_s }} s</td>
+    <td>{{ switch.traffic_bps | fmt_bps }}</td>
+    <td>{{ switch.counter }}</td>
+    <td>{{ switch.silent_remaining_s }} s</td>
+  </tr>
+</table>
+{% else %}
+<p class="bad">无法获取样例交换机状态（可能正在不应答）。</p>
+{% endif %}
+
+<h2>最近轮询记录</h2>
+<table>
+  <tr><th>时间</th><th>结果</th><th>速率</th><th>计数器</th><th>间隔(s)</th><th>说明</th></tr>
+  {% for h in history %}
+  <tr>
+    <td>{{ h.ts }}</td>
+    <td class="{{ 'ok' if h.status == 'ok' else 'bad' }}">{{ status_labels.get(h.status, h.status) }}</td>
+    <td>{{ h.rate_bps | fmt_bps }}</td>
+    <td>{{ h.counter if h.counter is not none else '—' }}</td>
+    <td>{{ h.elapsed_s if h.elapsed_s is not none else '—' }}</td>
+    <td>{{ h.reason }}</td>
+  </tr>
+  {% endfor %}
+</table>
+</body>
+</html>
