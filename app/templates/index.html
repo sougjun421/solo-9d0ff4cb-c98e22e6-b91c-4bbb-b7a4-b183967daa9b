@@ -27,7 +27,7 @@
 </head>
 <body>
 <h1>机房上联口测速演练 <span class="muted">（旧交换机 32 位字节计数器，mod 2³² 回绕）</span></h1>
-<p class="muted">每 3 秒自动刷新 ｜ 数据源：本地样例交换机 {{ switch_url }} ｜ 同一次启动内的两次读数，仅当线速允许的增量恰好一种时才报速率</p>
+<p class="muted">每 3 秒自动刷新 ｜ 数据源：本地样例交换机 {{ switch_url }} ｜ 同一次启动内，按<strong>设备采样时刻之差</strong>与线速判定字节增量，只有唯一解才报速率</p>
 
 {% with msgs = get_flashed_messages() %}
   {% if msgs %}{% for m in msgs %}<div class="flash">{{ m }}</div>{% endfor %}{% endif %}
@@ -40,9 +40,9 @@
 
 <div class="cards">
   <div class="card">
-    <div class="k">测得速率（最近一次成功）</div>
+    <div class="k">测得速率（最近一次成功，缺值时不覆盖）</div>
     <div class="v {{ 'ok' if last_rate_bps is not none }}">{{ last_rate_bps | fmt_bps }}</div>
-    <div class="muted">{{ last_rate_ts if last_rate_ts else '尚无成功测速' }}</div>
+    <div class="muted">{{ last_rate_ts if last_rate_ts else '尚无成功测速' }}{% if last_sampled_uptime is not none %} ｜ 设备采样时刻（启动后 {{ last_sampled_uptime }} s）{% endif %}</div>
   </div>
   <div class="card">
     <div class="k">当前状态 / 缺值原因</div>
@@ -66,10 +66,25 @@
   端口线速(Mbps) <input type="number" name="line_rate_mbps" step="any" min="0.1" value="{{ line_rate_mbps }}">
   查询限额(次/分钟) <input type="number" name="quota_per_min" min="1" value="{{ quota_limit }}">
   轮询间隔(秒) <input type="number" name="poll_interval_s" step="any" min="0.2" value="{{ poll_interval_s }}">
-  模拟流量(Mbps) <input type="number" name="traffic_mbps" step="any" min="0" value="{{ traffic_mbps }}" placeholder="不变">
   <button type="submit">应用</button>
 </form>
 <p class="muted">提示：升级上联后若出现“回绕歧义”，说明 32 位计数器在该线速与间隔下不够用——缩短轮询间隔可消除歧义，但会提高每分钟查询次数，需要相应调高限额。</p>
+
+<h2>模拟流量（随时可改，慢答等待期间也生效）</h2>
+<form method="post" action="{{ url_for('update_traffic') }}">
+  模拟流量(Mbps) <input type="number" name="traffic_mbps" step="any" min="0" value="{{ '%.0f' % (switch.traffic_bps / 1e6) if switch else '' }}" placeholder="如 300">
+  <button type="submit">应用流量</button>
+</form>
+<p class="muted">流量改动按设备收到指令的时刻生效：改动前的字节仍按旧流量累计，改动后按新流量累计。</p>
+
+<h2>应答快慢（作用于样例交换机查询面）</h2>
+<form method="post" action="{{ url_for('inject_latency') }}">
+  <label><input type="checkbox" name="alternating" {% if switch and switch.latency.mode == 'alternate' %}checked{% endif %}> 快慢交替应答</label>
+  <label><input type="checkbox" name="slow_only" {% if switch and switch.latency.mode == 'slow' %}checked{% endif %}> 固定慢答</label>
+  慢答时延(毫秒) <input type="number" name="slow_answer_ms" step="any" min="0" max="{{ max_slow_answer_ms }}" value="{{ slow_answer_ms }}">
+  <button type="submit">应用应答方式</button>
+</form>
+<p class="muted">开启后一快一慢：慢答只把<strong>已经取好的样本</strong>推迟发回，样本里的设备采样时刻不变；每笔计数都按自己的采样时刻解算，快慢交替不会把稳定流量测成跳变。固定慢答用于实测“等回包时改流量”。</p>
 
 <h2>故障注入（作用于样例交换机）</h2>
 <form class="inline" method="post" action="{{ url_for('inject_reboot') }}">
@@ -82,16 +97,22 @@
 <form class="inline" method="post" action="{{ url_for('inject_resume') }}">
   <button type="submit">恢复应答</button>
 </form>
+<form class="inline" method="post" action="{{ url_for('inject_stale') }}">
+  <button type="submit">重复返回旧样本</button> 次数
+  <input class="narrow" type="number" name="count" value="1" min="1" max="100">
+</form>
 
 <h2>样例交换机状态</h2>
 {% if switch %}
 <table>
-  <tr><th>启动标识</th><th>运行时长</th><th>模拟流量</th><th>当前计数器</th><th>不应答剩余</th></tr>
+  <tr><th>启动标识</th><th>运行时长</th><th>模拟流量</th><th>当前计数器</th><th>应答方式</th><th>不应答剩余</th></tr>
   <tr>
     <td>{{ switch.boot_id }}</td>
     <td>{{ switch.uptime_s }} s</td>
     <td>{{ switch.traffic_bps | fmt_bps }}</td>
     <td>{{ switch.counter }}</td>
+    <td>{{ {'normal': '即时', 'alternate': '快慢交替', 'slow': '固定慢答'}.get(switch.latency.mode, switch.latency.mode) }}
+        {% if switch.latency.mode == 'alternate' %}（{% if switch.latency.fast_ms %}{{ switch.latency.fast_ms }} / {% endif %}{{ switch.latency.slow_ms }} ms）{% endif %}</td>
     <td>{{ switch.silent_remaining_s }} s</td>
   </tr>
 </table>
@@ -101,17 +122,20 @@
 
 <h2>最近轮询记录</h2>
 <table>
-  <tr><th>时间</th><th>结果</th><th>速率</th><th>计数器</th><th>间隔(s)</th><th>说明</th></tr>
+  <tr><th>时间</th><th>结果</th><th>速率</th><th>计数器</th><th>采样时刻(s)</th><th>采样间隔(s)</th><th>收包时刻(s)</th><th>说明</th></tr>
   {% for h in history %}
   <tr>
     <td>{{ h.ts }}</td>
     <td class="{{ 'ok' if h.status == 'ok' else 'bad' }}">{{ status_labels.get(h.status, h.status) }}</td>
     <td>{{ h.rate_bps | fmt_bps }}</td>
     <td>{{ h.counter if h.counter is not none else '—' }}</td>
-    <td>{{ h.elapsed_s if h.elapsed_s is not none else '—' }}</td>
+    <td>{{ '%.3f' % h.sampled_at if h.sampled_at is not none else '—' }}</td>
+    <td>{{ '%.3f' % h.elapsed_s if h.elapsed_s is not none else '—' }}</td>
+    <td>{{ '%.3f' % h.recv_at if h.recv_at is not none else '—' }}</td>
     <td>{{ h.reason }}</td>
   </tr>
   {% endfor %}
 </table>
+<p class="muted">“采样时刻”是设备取数时的单调时钟，“收包时刻”是演练页收到应答的本机时刻。快慢交替应答下两者会明显错位，但速率只用采样时刻之差解算。</p>
 </body>
 </html>

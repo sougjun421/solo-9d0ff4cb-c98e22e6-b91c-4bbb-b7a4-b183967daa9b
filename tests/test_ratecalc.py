@@ -5,10 +5,14 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
-from ratecalc import (AMBIGUOUS, COUNTER_MODULUS, IMPOSSIBLE, OK,
-                      solve_rate, wrap_candidates)
+from ratecalc import (AMBIGUOUS, BASELINE, COUNTER_MODULUS, IMPOSSIBLE, NO_ADVANCE,
+                      OK, REBOOT, evaluate_readings, solve_rate, wrap_candidates)
 
 MOD = COUNTER_MODULUS
+
+
+def reading(counter, sampled_at, boot_id="boot-a"):
+    return {"counter": counter, "boot_id": boot_id, "sampled_at": sampled_at}
 
 
 class TestWrapCandidates(unittest.TestCase):
@@ -76,6 +80,81 @@ class TestSolveRate(unittest.TestCase):
         max_bytes = int(1e9 / 8 * 2.0)  # 2.5 亿
         r = solve_rate(0, max_bytes + 1000, 2.0, 1e9, tolerance=0.001)
         self.assertEqual(r["status"], OK)
+
+
+class TestEvaluateReadings(unittest.TestCase):
+    """按设备采样时刻比较两笔读数。"""
+
+    def test_first_reading_is_baseline(self):
+        r = evaluate_readings(None, reading(500, 10.0), 1e9)
+        self.assertEqual(r["status"], BASELINE)
+        self.assertIsNone(r["rate_bps"])
+
+    def test_rate_uses_device_sampled_at_not_receive_time(self):
+        # 两笔样本采样时刻相距 2.0s，计数差 250MB → 1 Gbps。
+        r = evaluate_readings(reading(0, 100.0), reading(250_000_000, 102.0),
+                              1e9)
+        self.assertEqual(r["status"], OK)
+        self.assertAlmostEqual(r["rate_bps"], 1e9, places=3)
+        self.assertAlmostEqual(r["elapsed_s"], 2.0, places=9)
+
+    def test_slow_answer_would_look_wrong_if_receive_time_used(self):
+        # 慢答让本机收包时刻只差 0.5s，但设备采样时刻差 2.0s；
+        # 按采样时刻解算仍是 1 Gbps，不会误报增量异常
+        r = evaluate_readings(reading(0, 100.0), reading(250_000_000, 102.0),
+                              1e9)
+        self.assertEqual(r["status"], OK)
+        self.assertAlmostEqual(r["rate_bps"], 1e9, places=3)
+
+    def test_jittered_sampling_does_not_flip_to_ambiguous(self):
+        # 线速 1G、采样间隔因快慢应答抖动在 1.6s~2.4s 之间：
+        # 上限 200MB~300MB 远小于 2^32，任何抖动下都只有 k=0 一个候选
+        for sampled_gap in (1.6, 2.0, 2.4):
+            r = evaluate_readings(reading(0, 100.0),
+                                  reading(int(1e9 / 8 * sampled_gap),
+                                          100.0 + sampled_gap), 1e9,
+                                  tolerance=0.001)
+            self.assertEqual(r["status"], OK, "gap=%s" % sampled_gap)
+            self.assertAlmostEqual(r["rate_bps"], 1e9, places=3)
+
+    def test_advanced_sample_that_is_short_makes_delta_impossible(self):
+        # 采样只前进了 0.2s，但计数差是 2s 的量（1G 下 250MB）：
+        # 不是歧义，是增量异常，说明计数不连续或线速设置过低
+        r = evaluate_readings(reading(0, 100.0), reading(250_000_000, 100.2),
+                              1e9)
+        self.assertEqual(r["status"], IMPOSSIBLE)
+
+    def test_zero_advance_is_no_advance(self):
+        r = evaluate_readings(reading(0, 100.0), reading(0, 100.0), 1e9)
+        self.assertEqual(r["status"], NO_ADVANCE)
+        self.assertIsNone(r["rate_bps"])
+        self.assertIn("保留", r["reason"])
+
+    def test_backward_sample_is_no_advance(self):
+        r = evaluate_readings(reading(0, 100.0), reading(0, 99.5), 1e9)
+        self.assertEqual(r["status"], NO_ADVANCE)
+        self.assertIsNone(r["rate_bps"])
+
+    def test_reboot_discards_old_baseline(self):
+        r = evaluate_readings(reading(1234, 100.0, boot_id="old"),
+                              reading(0, 100.5, boot_id="new"), 1e9)
+        self.assertEqual(r["status"], REBOOT)
+        self.assertIsNone(r["rate_bps"])
+
+    def test_reboot_first_reading_after_restart_is_not_measured(self):
+        # 重启后首笔读数必须先只建基线；下一笔同启动读数才可测速
+        first = evaluate_readings(reading(1234, 100.0, boot_id="old"),
+                                  reading(0, 100.5, boot_id="new"), 1e9)
+        self.assertEqual(first["status"], REBOOT)
+        second = evaluate_readings(reading(0, 100.5, boot_id="new"),
+                                   reading(250_000_000, 102.5, boot_id="new"),
+                                   1e9)
+        self.assertEqual(second["status"], OK)
+        self.assertAlmostEqual(second["rate_bps"], 1e9, places=3)
+
+    def test_ambiguous_still_ambiguous_with_sampled_time(self):
+        r = evaluate_readings(reading(0, 100.0), reading(1000, 105.0), 100e9)
+        self.assertEqual(r["status"], AMBIGUOUS)
 
 
 if __name__ == "__main__":
